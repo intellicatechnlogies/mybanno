@@ -1623,6 +1623,15 @@ def checkout_complete(request):
             "payment_attempt": attempt,
             "razorpay_key_id": key_id,
             "payment_config": payment_config,
+            "razorpay_test_upi": bool(
+                attempt
+                and key_id.startswith("rzp_test_")
+                and attempt.payment_method in (
+                    PaymentAttempt.Method.PHONEPE,
+                    PaymentAttempt.Method.GOOGLE_PAY,
+                    PaymentAttempt.Method.UPI,
+                )
+            ),
         },
     )
 

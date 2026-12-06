@@ -30,6 +30,12 @@
     {% elif payment_attempt %}
     <p>Your order is saved, but payment is still pending. Complete payment below to confirm it.</p>
     {% endif %}
+    {% if razorpay_test_upi %}
+    <aside class="payment-test-mode-notice" role="note">
+      <strong>Razorpay test mode</strong>
+      <span>This is a simulated payment. A real PhonePe or Google Pay scan cannot pay the test QR, which may show a test payee such as <code>random@razorpay</code>. Use Razorpay's test UPI flow and its <code>success@razorpay</code> / <code>failure@razorpay</code> test IDs when prompted. For real UPI payments, switch both stored Razorpay keys to live mode and enable UPI Intent/QR for the merchant account.</span>
+    </aside>
+    {% endif %}
     <div class="checkout-success-summary">
       {% for item in order.items.all %}
       <p>{% if item.color %}<span class="order-color-label"><i style="--swatch:{{ item.color_code }}" aria-hidden="true"></i> {{ item.color }}</span> · {% endif %}{{ item.product_name }}{% if item.size %} · {{ item.size }}{% endif %} × {{ item.quantity }} <strong>{{ item.unit_price|floatformat:2 }}</strong></p>

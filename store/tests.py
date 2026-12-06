@@ -775,6 +775,8 @@ class StorefrontTests(TestCase):
 
         response = self.client.get(reverse("checkout_complete"))
         self.assertContains(response, "Complete your payment")
+        self.assertContains(response, "Razorpay test mode")
+        self.assertContains(response, "random@razorpay")
         self.assertContains(response, "Linen Shirt")
         instruments = response.context["payment_config"]["checkout_config"]["display"]["blocks"]["selected"]["instruments"]
         self.assertEqual(instruments, [{"method": "upi"}])
