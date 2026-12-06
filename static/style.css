@@ -273,4 +273,7 @@ main { padding-top:104px; }
 .payment-selected-indicator svg { width:13px; height:13px; }
 .payment-method-option input:checked~.payment-selected-indicator { border-color:var(--accent); background:var(--accent); color:#fff; }
 .checkout-note span { margin-right:5px; }
+.payment-test-mode-notice { display:grid; gap:6px; margin:0; padding:14px 16px; border:1px solid #e8c98c; border-radius:7px; background:#fff8e9; color:#5f4b24; font-size:13px; line-height:1.55; }
+.payment-test-mode-notice strong { color:#503b11; font-size:14px; }
+.payment-test-mode-notice code { padding:1px 4px; border-radius:3px; background:rgba(95,75,36,.08); font-family:ui-monospace,monospace; font-size:.95em; }
 @media (max-width:560px) { .payment-method-group-title { align-items:flex-start; flex-direction:column; gap:4px; padding:14px 13px 8px; }.checkout-form .payment-method-option { grid-template-columns:46px minmax(0,1fr) 22px; min-height:76px; gap:11px; padding:11px 13px; }.payment-method-icon { width:46px; height:46px; } }
