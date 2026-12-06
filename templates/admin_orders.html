@@ -33,6 +33,7 @@
             <th>Customer / Delivery</th>
             <th>Items</th>
             <th>Total</th>
+            <th>Payment</th>
             <th>Status</th>
             <th>Remarks</th>
             <th>Actions</th>
@@ -59,6 +60,20 @@
                 </ul>
               </td>
               <td><strong>{{ order.subtotal|floatformat:2 }}</strong></td>
+              <td>
+                {% for payment in order.payment_records %}
+                  <p>Method: {{ payment.get_payment_method_display }}</p>
+                  <p><strong>{{ payment.get_status_display }}</strong> · {{ payment.currency }} {{ payment.amount|floatformat:2 }}</p>
+                  {% if payment.provider_order_id %}<p>Razorpay order: {{ payment.provider_order_id }}</p>{% endif %}
+                  {% for payment_transaction in payment.transactions.all %}
+                    {% if payment_transaction.provider_payment_id %}<p>Transaction: {{ payment_transaction.provider_payment_id }}</p>{% endif %}
+                    {% if payment_transaction.status == 'failed' and payment_transaction.failure_reason %}<p>Failure: {{ payment_transaction.failure_reason }}</p>{% endif %}
+                  {% endfor %}
+                  {% if payment.status == 'failed' and payment.failure_reason %}<p>Failure: {{ payment.failure_reason }}</p>{% endif %}
+                {% empty %}
+                  <span>Not recorded</span>
+                {% endfor %}
+              </td>
               <td>
                 <span class="order-status order-status-{{ order.status }}">{{ order.get_status_display }}</span>
                 <label class="sr-only" for="order-status-{{ order.pk }}">Order #{{ order.pk }} status</label>

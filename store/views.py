@@ -12,8 +12,8 @@ from django.contrib import messages
 from django.contrib.auth.hashers import check_password, make_password
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
-from django.db import transaction
-from django.db.models import BooleanField, DecimalField, Q
+from django.db import IntegrityError, transaction
+from django.db.models import BooleanField, DecimalField, Prefetch, Q
 from django.db.models.expressions import RawSQL
 from django.db.models.functions import Coalesce, Lower
 from django.http import FileResponse, HttpResponse, HttpResponseRedirect, JsonResponse
@@ -40,11 +40,23 @@ from .models import (
     Credential,
     Customer,
     CustomerCartItem,
+    PaymentAttempt,
+    PaymentTransaction,
+    PaymentWebhookEvent,
     Product,
     ShopOrder,
     ShopOrderItem,
 )
 from .product_names import product_name_options, remove_product_name_option
+from .payments import (
+    PaymentConfigurationError,
+    PaymentProviderError,
+    amount_in_paise,
+    create_razorpay_order,
+    get_razorpay_credentials,
+    verify_payment_signature,
+    verify_webhook_signature,
+)
 from .s3_media import delete_media_url, get_media_s3_client, load_media_config
 
 PRODUCT_BATCH_SIZE = 50
@@ -348,7 +360,14 @@ def customer_required(view):
 @customer_required
 def order_history(request):
     customer = get_object_or_404(Customer, pk=request.session["customer_id"])
-    orders = ShopOrder.objects.filter(customer=customer).prefetch_related("items").order_by("-created_at", "-pk")
+    orders = ShopOrder.objects.filter(customer=customer).prefetch_related(
+        "items",
+        Prefetch(
+            "payment_attempts",
+            queryset=PaymentAttempt.objects.prefetch_related("transactions"),
+            to_attr="payment_records",
+        ),
+    ).order_by("-created_at", "-pk")
     return render(request, "order_history.html", {"orders": orders})
 
 
@@ -861,6 +880,179 @@ def save_customer_cart(request, customer=None):
         )
 
 
+def restore_order_stock(attempt):
+    if attempt.stock_released or not attempt.order_id:
+        return
+    quantities = {}
+    for item in attempt.order.items.all():
+        if item.product_id:
+            key = (item.product_id, item.color, item.size)
+            quantities[key] = quantities.get(key, 0) + item.quantity
+
+    product_ids = sorted({key[0] for key in quantities})
+    products = {
+        product.pk: product
+        for product in Product.objects.select_for_update().filter(pk__in=product_ids).order_by("pk")
+    }
+    for (product_id, color, size), quantity in quantities.items():
+        product = products.get(product_id)
+        if product is None:
+            continue
+        if product.colors and color in product.color_stock:
+            product.color_stock[color][size] = product.stock_for_size(size, color) + quantity
+            product.size_stock = {
+                stock_size: product.stock_for_size(stock_size)
+                for stock_size in product.size_list
+            }
+            product.stock = product.total_stock
+            product.save(update_fields=["color_stock", "size_stock", "stock"])
+        elif product.has_size_stock and size:
+            product.size_stock[size] = product.stock_for_size(size) + quantity
+            product.stock = product.total_stock
+            product.save(update_fields=["size_stock", "stock"])
+        else:
+            product.stock += quantity
+            product.save(update_fields=["stock"])
+    attempt.stock_released = True
+
+
+def reserve_order_stock_again(attempt):
+    if not attempt.stock_released or not attempt.order_id:
+        return True
+    quantities = {}
+    for item in attempt.order.items.all():
+        if item.product_id:
+            key = (item.product_id, item.color, item.size)
+            quantities[key] = quantities.get(key, 0) + item.quantity
+    product_ids = sorted({key[0] for key in quantities})
+    products = {
+        product.pk: product
+        for product in Product.objects.select_for_update().filter(pk__in=product_ids).order_by("pk")
+    }
+    for (product_id, color, size), quantity in quantities.items():
+        product = products.get(product_id)
+        if product is None or product.stock_for_size(size, color if product.colors else None) < quantity:
+            return False
+    for (product_id, color, size), quantity in quantities.items():
+        product = products[product_id]
+        if product.colors:
+            product.color_stock[color][size] = product.stock_for_size(size, color) - quantity
+            product.size_stock = {
+                stock_size: product.stock_for_size(stock_size)
+                for stock_size in product.size_list
+            }
+            product.stock = product.total_stock
+            product.save(update_fields=["color_stock", "size_stock", "stock"])
+        elif product.has_size_stock and size:
+            product.size_stock[size] = product.stock_for_size(size) - quantity
+            product.stock = product.total_stock
+            product.save(update_fields=["size_stock", "stock"])
+        else:
+            product.stock -= quantity
+            product.save(update_fields=["stock"])
+    attempt.stock_released = False
+    return True
+
+
+def mark_payment_failed(attempt_id, code, reason, payment_id=None, source="webhook"):
+    with transaction.atomic():
+        attempt = PaymentAttempt.objects.select_for_update().select_related("order").get(pk=attempt_id)
+        reason = str(reason or "Payment failed.")[:2000]
+        code = str(code or "payment_failed")[:100]
+        if payment_id:
+            payment_transaction, created = PaymentTransaction.objects.get_or_create(
+                provider_payment_id=payment_id,
+                defaults={
+                    "payment_attempt": attempt,
+                    "status": PaymentTransaction.Status.FAILED,
+                    "amount": attempt.amount,
+                    "currency": attempt.currency,
+                    "failure_code": code,
+                    "failure_reason": reason,
+                    "source": source,
+                },
+            )
+            if (
+                not created
+                and payment_transaction.payment_attempt_id == attempt.pk
+                and payment_transaction.status != PaymentTransaction.Status.PAID
+            ):
+                payment_transaction.status = PaymentTransaction.Status.FAILED
+                payment_transaction.failure_code = code
+                payment_transaction.failure_reason = reason
+                payment_transaction.source = source
+                payment_transaction.updated_at = timezone.now()
+                payment_transaction.save(update_fields=[
+                    "status", "failure_code", "failure_reason", "source", "updated_at"
+                ])
+        if attempt.status != PaymentAttempt.Status.PAID:
+            attempt.status = PaymentAttempt.Status.FAILED
+            attempt.failure_code = code
+            attempt.failure_reason = reason
+            attempt.updated_at = timezone.now()
+            restore_order_stock(attempt)
+            attempt.save(update_fields=[
+                "status", "failure_code", "failure_reason", "stock_released", "updated_at"
+            ])
+
+
+def mark_payment_paid(attempt_id, payment_id=None, source="checkout"):
+    with transaction.atomic():
+        attempt = PaymentAttempt.objects.select_for_update().select_related("order").get(pk=attempt_id)
+        if payment_id:
+            payment_transaction, created = PaymentTransaction.objects.get_or_create(
+                provider_payment_id=payment_id,
+                defaults={
+                    "payment_attempt": attempt,
+                    "status": PaymentTransaction.Status.PAID,
+                    "amount": attempt.amount,
+                    "currency": attempt.currency,
+                    "source": source,
+                },
+            )
+            if not created and payment_transaction.payment_attempt_id == attempt.pk:
+                payment_transaction.status = PaymentTransaction.Status.PAID
+                payment_transaction.failure_code = ""
+                payment_transaction.failure_reason = ""
+                payment_transaction.source = source
+                payment_transaction.updated_at = timezone.now()
+                payment_transaction.save(update_fields=[
+                    "status", "failure_code", "failure_reason", "source", "updated_at"
+                ])
+        if attempt.status != PaymentAttempt.Status.PAID:
+            stock_reserved = reserve_order_stock_again(attempt)
+            if not stock_reserved and attempt.order_id:
+                order = attempt.order
+                warning = "Payment confirmed after reserved stock was released; check availability and contact the customer."
+                order.remarks = (f"{order.remarks}\n{warning}" if order.remarks else warning)[:2000]
+                order.save(update_fields=["remarks"])
+            attempt.status = PaymentAttempt.Status.PAID
+            attempt.failure_code = ""
+            attempt.failure_reason = ""
+            attempt.paid_at = timezone.now()
+            attempt.updated_at = timezone.now()
+            attempt.stock_released = not stock_reserved
+            attempt.save(update_fields=[
+                "status", "failure_code", "failure_reason", "paid_at", "updated_at", "stock_released"
+            ])
+
+
+def expire_stale_payment_attempts():
+    expired_ids = list(PaymentAttempt.objects.filter(
+        status=PaymentAttempt.Status.PENDING,
+        expires_at__lte=timezone.now(),
+        stock_released=False,
+    ).values_list("pk", flat=True))
+    for attempt_id in expired_ids:
+        mark_payment_failed(
+            attempt_id,
+            "payment_window_expired",
+            "Payment window expired before Razorpay confirmed payment.",
+            source="expiry",
+        )
+    return len(expired_ids)
+
+
 def cart_add(request):
     if request.method != "POST":
         return HttpResponse(status=405)
@@ -1063,6 +1255,8 @@ def checkout(request):
         params = {"login": "1", "next": reverse("checkout")}
         return redirect(f"{reverse('index')}?{urlencode(params)}")
 
+    expire_stale_payment_attempts()
+
     cart_data = request.session.get("shop_cart", {})
     cart_data = cart_data if isinstance(cart_data, dict) else {}
     if not cart_data:
@@ -1108,12 +1302,22 @@ def checkout(request):
         },
     )
     if request.method == "POST" and form.is_valid():
+        selected_payment_method = form.cleaned_data["payment_method"]
+        is_cod = selected_payment_method == PaymentAttempt.Method.COD
+        razorpay_credentials = None
+        credential_error = None
+        if not is_cod:
+            try:
+                razorpay_credentials = get_razorpay_credentials()
+            except PaymentConfigurationError as exc:
+                credential_error = str(exc)
         product_ids = {
             item.get("product_id")
             for item in cart_data.values()
             if isinstance(item, dict) and str(item.get("product_id", "")).isdigit()
         }
         order = None
+        payment_attempt = None
         stock_error = None
         with transaction.atomic():
             products = {
@@ -1202,16 +1406,70 @@ def checkout(request):
                     else:
                         product.stock -= quantity
                         product.save(update_fields=["stock"])
+                payment_attempt = PaymentAttempt.objects.create(
+                    order=order,
+                    customer=customer,
+                    order_number=order.order_number,
+                    amount=subtotal,
+                    currency="INR",
+                    payment_method=selected_payment_method,
+                    provider="cash_on_delivery" if is_cod else "razorpay",
+                    status=(
+                        PaymentAttempt.Status.COD_PENDING
+                        if is_cod
+                        else PaymentAttempt.Status.PENDING
+                    ),
+                )
 
         if stock_error:
             messages.error(request, stock_error)
             return redirect("cart")
-        if order is not None:
-            request.session["shop_cart"] = {}
-            customer = get_customer_from_session(request)
-            if customer is not None:
+        if order is not None and payment_attempt is not None:
+            if is_cod:
+                request.session["shop_cart"] = {}
                 customer.cart_items.all().delete()
+            elif credential_error:
+                mark_payment_failed(
+                    payment_attempt.pk,
+                    "payment_configuration_error",
+                    credential_error,
+                    source="configuration",
+                )
+            else:
+                try:
+                    provider_order = create_razorpay_order(
+                        razorpay_credentials,
+                        order.subtotal,
+                        order.order_number,
+                        {"order_number": order.order_number, "customer_id": str(customer.pk)},
+                    )
+                    provider_amount = provider_order.get("amount")
+                    provider_currency = provider_order.get("currency", "INR")
+                    if (
+                        provider_amount != amount_in_paise(order.subtotal)
+                        or provider_currency != "INR"
+                        or not str(provider_order["id"]).startswith("order_")
+                    ):
+                        raise PaymentProviderError(
+                            "Razorpay returned an order with unexpected payment details.",
+                            "invalid_response",
+                        )
+                except (PaymentProviderError, ValueError, KeyError) as exc:
+                    mark_payment_failed(
+                        payment_attempt.pk,
+                        getattr(exc, "code", "invalid_provider_response"),
+                        getattr(exc, "reason", str(exc)),
+                        source="order_creation",
+                    )
+                else:
+                    payment_attempt.provider_order_id = str(provider_order["id"])
+                    payment_attempt.updated_at = timezone.now()
+                    payment_attempt.save(update_fields=["provider_order_id", "updated_at"])
+                    request.session["shop_cart"] = {}
+                    customer.cart_items.all().delete()
+
             request.session["last_order_id"] = order.pk
+            request.session["last_payment_attempt_id"] = payment_attempt.pk
             return redirect("checkout_complete")
 
     return render(
@@ -1228,7 +1486,259 @@ def checkout_complete(request):
     order = get_object_or_404(ShopOrder.objects.prefetch_related("items"), pk=order_id)
     if order.customer_id and order.customer_id != request.session.get("customer_id"):
         return redirect("index")
-    return render(request, "checkout_complete.html", {"order": order})
+    expire_stale_payment_attempts()
+    attempt_id = request.session.get("last_payment_attempt_id")
+    attempt = None
+    key_id = ""
+    payment_config = None
+    if attempt_id:
+        attempt = PaymentAttempt.objects.filter(pk=attempt_id, order=order).first()
+    if attempt and attempt.status == PaymentAttempt.Status.PAID:
+        request.session["shop_cart"] = {}
+        if order.customer_id == request.session.get("customer_id"):
+            order.customer.cart_items.all().delete()
+    elif attempt and attempt.status == PaymentAttempt.Status.FAILED and not request.session.get("shop_cart"):
+        failed_cart = {}
+        for item in order.items.select_related("product").all():
+            if not item.product_id:
+                continue
+            product = item.product
+            key = (
+                f"{product.pk}|{item.color}|{item.size}"
+                if product.colors
+                else f"{product.pk}|{item.size}"
+            )
+            failed_cart[key] = {
+                "product_id": product.pk,
+                "color": item.color,
+                "color_code": item.color_code or product.color_value_for(item.color),
+                "size": item.size,
+                "quantity": item.quantity,
+            }
+        request.session["shop_cart"] = failed_cart
+        if order.customer_id == request.session.get("customer_id") and failed_cart:
+            save_customer_cart(request, order.customer)
+    if attempt and attempt.status == PaymentAttempt.Status.PENDING and attempt.provider_order_id:
+        try:
+            key_id = get_razorpay_credentials()["key_id"]
+        except PaymentConfigurationError:
+            key_id = ""
+        if key_id:
+            if attempt.payment_method == PaymentAttempt.Method.PHONEPE:
+                instrument = {"method": "upi", "apps": ["phonepe"]}
+                payment_block_name = "Pay using PhonePe"
+            elif attempt.payment_method == PaymentAttempt.Method.GOOGLE_PAY:
+                instrument = {"method": "upi", "apps": ["google_pay"]}
+                payment_block_name = "Pay using Google Pay"
+            elif attempt.payment_method == PaymentAttempt.Method.UPI:
+                instrument = {"method": "upi"}
+                payment_block_name = "Pay using any UPI app"
+            else:
+                card_type = (
+                    "debit"
+                    if attempt.payment_method == PaymentAttempt.Method.DEBIT_CARD
+                    else "credit"
+                )
+                instrument = {"method": "card", "types": [card_type]}
+                payment_block_name = f"Pay using {card_type} card"
+            payment_config = {
+                "key_id": key_id,
+                "order_id": attempt.provider_order_id,
+                "attempt_id": attempt.pk,
+                "payment_method": attempt.payment_method,
+                "checkout_config": {
+                    "display": {
+                        "blocks": {
+                            "selected": {
+                                "name": payment_block_name,
+                                "instruments": [instrument],
+                            }
+                        },
+                        "sequence": ["block.selected"],
+                        "preferences": {"show_default_blocks": False},
+                    }
+                },
+                "amount": amount_in_paise(attempt.amount),
+                "currency": attempt.currency,
+                "name": "Mybanno",
+                "description": f"Order {attempt.order_number}",
+                "prefill": {
+                    "name": order.delivery_address.splitlines()[0] if order.delivery_address else "",
+                    "email": order.customer.email if order.customer_id else "",
+                    "contact": order.mobile_number,
+                },
+                "verify_url": reverse("verify_razorpay_payment"),
+                "failure_url": reverse("report_razorpay_failure"),
+            }
+    return render(
+        request,
+        "checkout_complete.html",
+        {
+            "order": order,
+            "payment_attempt": attempt,
+            "razorpay_key_id": key_id,
+            "payment_config": payment_config,
+        },
+    )
+
+
+@customer_required
+@require_POST
+def verify_razorpay_payment(request):
+    try:
+        payload = json.loads(request.body or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse({"error": "Invalid payment confirmation."}, status=400)
+    if not isinstance(payload, dict):
+        return JsonResponse({"error": "Invalid payment confirmation."}, status=400)
+    attempt_id = str(payload.get("attempt_id", ""))
+    if not attempt_id.isascii() or not attempt_id.isdigit():
+        return JsonResponse({"error": "Invalid payment confirmation."}, status=400)
+    attempt = get_object_or_404(
+        PaymentAttempt.objects.select_related("order"),
+        pk=int(attempt_id),
+        customer_id=request.session.get("customer_id"),
+    )
+    provider_order_id = str(payload.get("razorpay_order_id", ""))
+    payment_id = str(payload.get("razorpay_payment_id", ""))
+    signature = str(payload.get("razorpay_signature", ""))
+    if (
+        not provider_order_id
+        or provider_order_id != attempt.provider_order_id
+        or not payment_id
+        or len(payment_id) > 100
+        or len(signature) > 256
+    ):
+        return JsonResponse({"error": "Payment confirmation does not match this order."}, status=400)
+    try:
+        credentials = get_razorpay_credentials()
+    except PaymentConfigurationError:
+        return JsonResponse({"error": "Payment verification is temporarily unavailable."}, status=503)
+    if not verify_payment_signature(
+        credentials["key_secret"], provider_order_id, payment_id, signature
+    ):
+        return JsonResponse({"error": "Payment signature verification failed."}, status=400)
+    mark_payment_paid(attempt.pk, payment_id=payment_id, source="checkout_signature")
+    return JsonResponse({"success": True, "order_number": attempt.order_number})
+
+
+@customer_required
+@require_POST
+def report_razorpay_failure(request):
+    try:
+        payload = json.loads(request.body or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse({"error": "Invalid payment failure report."}, status=400)
+    if not isinstance(payload, dict):
+        return JsonResponse({"error": "Invalid payment failure report."}, status=400)
+    attempt_id = str(payload.get("attempt_id", ""))
+    if not attempt_id.isascii() or not attempt_id.isdigit():
+        return JsonResponse({"error": "Invalid payment failure report."}, status=400)
+    attempt = get_object_or_404(
+        PaymentAttempt,
+        pk=int(attempt_id),
+        customer_id=request.session.get("customer_id"),
+    )
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        error = {}
+    code = str(error.get("code", "payment_failed"))[:100]
+    description = str(error.get("description", "Payment was not completed."))[:1000]
+    metadata = error.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    payment_id = str(metadata.get("payment_id", ""))
+    if (
+        not payment_id
+        or len(payment_id) > 100
+        or not payment_id.isascii()
+        or any(not (character.isalnum() or character in "_-") for character in payment_id)
+    ):
+        payment_id = None
+    mark_payment_failed(
+        attempt.pk,
+        code,
+        f"Customer-reported Razorpay failure: {description}",
+        payment_id=payment_id,
+        source="checkout_report",
+    )
+    return JsonResponse({"success": True, "status": PaymentAttempt.Status.FAILED})
+
+
+@csrf_exempt
+@require_POST
+def razorpay_webhook(request):
+    if len(request.body) > 1024 * 1024:
+        return HttpResponse(status=413)
+    try:
+        credentials = get_razorpay_credentials(require_webhook_secret=True)
+    except PaymentConfigurationError:
+        return HttpResponse(status=503)
+    signature = request.headers.get("X-Razorpay-Signature", "")
+    if not verify_webhook_signature(credentials["webhook_secret"], request.body, signature):
+        return HttpResponse(status=401)
+    try:
+        payload = json.loads(request.body.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return HttpResponse(status=400)
+    if not isinstance(payload, dict) or not isinstance(payload.get("event"), str):
+        return HttpResponse(status=400)
+
+    event_type = payload["event"][:100]
+    event_header = request.headers.get("X-Razorpay-Event-Id", "")
+    event_id = hashlib.sha256((event_header or request.body.hex()).encode("utf-8")).hexdigest()
+    payload_data = payload.get("payload", {})
+    payment_data = payload_data.get("payment", {}) if isinstance(payload_data, dict) else {}
+    payment_entity = payment_data.get("entity", {}) if isinstance(payment_data, dict) else {}
+    order_data = payload_data.get("order", {}) if isinstance(payload_data, dict) else {}
+    order_entity = order_data.get("entity", {}) if isinstance(order_data, dict) else {}
+    if not isinstance(payment_entity, dict):
+        payment_entity = {}
+    if not isinstance(order_entity, dict):
+        order_entity = {}
+    provider_order_id = str(payment_entity.get("order_id") or order_entity.get("id") or "")
+    payment_id = str(payment_entity.get("id") or "")[:100] or None
+
+    with transaction.atomic():
+        try:
+            event = PaymentWebhookEvent.objects.create(event_id=event_id, event_type=event_type)
+        except IntegrityError:
+            return HttpResponse(status=200)
+        attempt = PaymentAttempt.objects.filter(provider_order_id=provider_order_id).first()
+        if attempt:
+            event.payment_attempt = attempt
+            event.save(update_fields=["payment_attempt"])
+            amount = payment_entity.get("amount", order_entity.get("amount_paid"))
+            currency = payment_entity.get("currency", order_entity.get("currency", "INR"))
+            amount_matches = amount is None or str(amount) == str(amount_in_paise(attempt.amount))
+            currency_matches = currency == "INR"
+            if event_type in ("payment.captured", "order.paid"):
+                if amount_matches and currency_matches:
+                    mark_payment_paid(attempt.pk, payment_id=payment_id, source="webhook")
+                else:
+                    attempt.failure_code = "amount_mismatch"
+                    attempt.failure_reason = "Razorpay webhook amount or currency did not match the order."
+                    attempt.updated_at = timezone.now()
+                    attempt.save(update_fields=["failure_code", "failure_reason", "updated_at"])
+            elif event_type == "payment.failed":
+                if amount_matches and currency_matches:
+                    failure_reason = str(payment_entity.get("error_description") or "Payment failed at Razorpay.")[:1000]
+                    failure_code = str(payment_entity.get("error_code") or "payment_failed")[:100]
+                    mark_payment_failed(
+                        attempt.pk,
+                        failure_code,
+                        failure_reason,
+                        payment_id=payment_id,
+                        source="webhook",
+                    )
+                else:
+                    attempt.failure_code = "amount_mismatch"
+                    attempt.failure_reason = "Razorpay failure webhook amount or currency did not match the order."
+                    attempt.updated_at = timezone.now()
+                    attempt.save(update_fields=["failure_code", "failure_reason", "updated_at"])
+        event.processed = True
+        event.save(update_fields=["processed"])
+    return HttpResponse(status=200)
 
 
 def admin_login(request):
@@ -1293,7 +1803,14 @@ def admin_orders(request):
         messages.warning(request, "The selected order status is not valid.")
         status_filter = ""
 
-    orders = ShopOrder.objects.prefetch_related("items").order_by("created_at", "pk")
+    orders = ShopOrder.objects.prefetch_related(
+        "items",
+        Prefetch(
+            "payment_attempts",
+            queryset=PaymentAttempt.objects.prefetch_related("transactions"),
+            to_attr="payment_records",
+        ),
+    ).order_by("created_at", "pk")
     if status_filter:
         orders = orders.filter(status=status_filter)
     page = Paginator(orders, 25).get_page(request.GET.get("page"))

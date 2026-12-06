@@ -1,6 +1,10 @@
 import time
 import base64
+import hashlib
+import hmac
 import json
+from io import BytesIO
+from urllib.error import HTTPError
 from unittest.mock import patch
 from datetime import timedelta
 from decimal import Decimal
@@ -13,7 +17,19 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .forms import DEFAULT_PRODUCT_NAMES, ProductForm
-from .models import AdminAccount, Credential, Customer, Product, ProductMedia, ShopOrder, ShopOrderItem
+from .models import (
+    AdminAccount,
+    Credential,
+    Customer,
+    PaymentAttempt,
+    PaymentTransaction,
+    PaymentWebhookEvent,
+    Product,
+    ProductMedia,
+    ShopOrder,
+    ShopOrderItem,
+)
+from .payments import PaymentProviderError
 from .s3_media import extract_s3_key, delete_media_url
 
 
@@ -57,6 +73,24 @@ class StorefrontTests(TestCase):
         )
         self.test_customer.set_password("TestPassword123!")
         self.test_customer.save(update_fields=["password_hash"])
+        for credential_type, value in (
+            ("key_id", "rzp_test_public_key"),
+            ("key_secret", "test-private-secret"),
+            ("webhook_secret", "test-webhook-secret"),
+        ):
+            credential = Credential(service="payment", credential_type=credential_type)
+            credential.set_plain_value(value)
+            credential.save()
+        self.razorpay_order_patch = patch(
+            "store.views.create_razorpay_order",
+            side_effect=lambda _credentials, amount, _receipt, _notes: {
+                "id": "order_test_123",
+                "amount": int(amount * 100),
+                "currency": "INR",
+            },
+        )
+        self.razorpay_order_mock = self.razorpay_order_patch.start()
+        self.addCleanup(self.razorpay_order_patch.stop)
         session = self.client.session
         session["customer_id"] = self.test_customer.pk
         session["customer_name"] = self.test_customer.first_name
@@ -127,6 +161,7 @@ class StorefrontTests(TestCase):
 
     def checkout_details(self, **overrides):
         details = {
+            "payment_method": PaymentAttempt.Method.UPI,
             "recipient_name": "Asha Sharma",
             "mobile_number": "9876543210",
             "address_line": "12 Example Road",
@@ -731,8 +766,294 @@ class StorefrontTests(TestCase):
         self.assertEqual(self.client.session["shop_cart"], {})
 
         response = self.client.get(reverse("checkout_complete"))
-        self.assertContains(response, "Thank you for your order")
+        self.assertContains(response, "Complete your payment")
         self.assertContains(response, "Linen Shirt")
+        instruments = response.context["payment_config"]["checkout_config"]["display"]["blocks"]["selected"]["instruments"]
+        self.assertEqual(instruments, [{"method": "upi"}])
+
+    def test_checkout_offers_cash_upi_and_card_methods(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        response = self.client.get(reverse("checkout"))
+        self.assertContains(response, "Cash on Delivery")
+        self.assertContains(response, "PhonePe")
+        self.assertContains(response, "Google Pay")
+        self.assertContains(response, "Pay by any supported UPI app")
+        self.assertContains(response, "UPI")
+        self.assertContains(response, "Debit card")
+        self.assertContains(response, "Credit card")
+
+    def test_cash_on_delivery_skips_razorpay_access_and_confirms_order(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        with patch("store.views.get_razorpay_credentials", side_effect=AssertionError("COD must not access gateway credentials")):
+            response = self.client.post(
+                reverse("checkout"),
+                self.checkout_details(payment_method=PaymentAttempt.Method.COD),
+            )
+
+        self.assertRedirects(response, reverse("checkout_complete"))
+        attempt = PaymentAttempt.objects.get()
+        self.assertEqual(attempt.payment_method, PaymentAttempt.Method.COD)
+        self.assertEqual(attempt.provider, "cash_on_delivery")
+        self.assertEqual(attempt.status, PaymentAttempt.Status.COD_PENDING)
+        self.razorpay_order_mock.assert_not_called()
+        self.assertEqual(self.client.session["shop_cart"], {})
+        receipt = self.client.get(reverse("checkout_complete"))
+        self.assertContains(receipt, "Cash on delivery")
+        self.assertContains(receipt, "pay")
+
+    def test_credit_card_choice_is_restricted_to_credit_card_at_razorpay(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        self.client.post(
+            reverse("checkout"),
+            self.checkout_details(payment_method=PaymentAttempt.Method.CREDIT_CARD),
+        )
+        attempt = PaymentAttempt.objects.get()
+        self.assertEqual(attempt.payment_method, PaymentAttempt.Method.CREDIT_CARD)
+        receipt = self.client.get(reverse("checkout_complete"))
+        instruments = receipt.context["payment_config"]["checkout_config"]["display"]["blocks"]["selected"]["instruments"]
+        self.assertEqual(instruments, [{"method": "card", "types": ["credit"]}])
+
+    def test_phonepe_choice_is_restricted_to_phonepe_upi_at_razorpay(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        self.client.post(
+            reverse("checkout"),
+            self.checkout_details(payment_method=PaymentAttempt.Method.PHONEPE),
+        )
+        attempt = PaymentAttempt.objects.get()
+        self.assertEqual(attempt.payment_method, PaymentAttempt.Method.PHONEPE)
+        receipt = self.client.get(reverse("checkout_complete"))
+        instruments = receipt.context["payment_config"]["checkout_config"]["display"]["blocks"]["selected"]["instruments"]
+        self.assertEqual(instruments, [{"method": "upi", "apps": ["phonepe"]}])
+
+    def test_google_pay_choice_is_restricted_to_google_pay_upi_at_razorpay(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        self.client.post(
+            reverse("checkout"),
+            self.checkout_details(payment_method=PaymentAttempt.Method.GOOGLE_PAY),
+        )
+        attempt = PaymentAttempt.objects.get()
+        self.assertEqual(attempt.payment_method, PaymentAttempt.Method.GOOGLE_PAY)
+        receipt = self.client.get(reverse("checkout_complete"))
+        instruments = receipt.context["payment_config"]["checkout_config"]["display"]["blocks"]["selected"]["instruments"]
+        self.assertEqual(instruments, [{"method": "upi", "apps": ["google_pay"]}])
+
+    def test_access_denied_from_razorpay_has_safe_key_mode_guidance(self):
+        body = json.dumps({
+            "error": {"code": "BAD_REQUEST_ERROR", "description": "Access Denied"}
+        }).encode("utf-8")
+        denied = HTTPError("https://api.razorpay.com/v1/orders", 403, "Forbidden", {}, BytesIO(body))
+        with patch("store.payments.urlopen", side_effect=denied):
+            with self.assertRaises(PaymentProviderError) as error:
+                from .payments import create_razorpay_order
+                create_razorpay_order(
+                    {"key_id": "public-id", "key_secret": "never-display-this"},
+                    Decimal("10.00"),
+                    "MB-TEST",
+                    {},
+                )
+
+        self.assertEqual(error.exception.code, "razorpay_access_denied")
+        self.assertIn("same test/live mode", error.exception.reason)
+        self.assertNotIn("never-display-this", error.exception.reason)
+
+    def test_verified_razorpay_checkout_stores_payment_transaction(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        self.client.post(reverse("checkout"), self.checkout_details())
+        attempt = PaymentAttempt.objects.get()
+        self.assertEqual(attempt.status, PaymentAttempt.Status.PENDING)
+        self.assertEqual(attempt.amount, Decimal("60.00"))
+
+        payment_id = "pay_test_123"
+        signature = hmac.new(
+            b"test-private-secret",
+            f"{attempt.provider_order_id}|{payment_id}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        response = self.client.post(
+            reverse("verify_razorpay_payment"),
+            data=json.dumps({
+                "attempt_id": attempt.pk,
+                "razorpay_order_id": attempt.provider_order_id,
+                "razorpay_payment_id": payment_id,
+                "razorpay_signature": signature,
+            }),
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, PaymentAttempt.Status.PAID)
+        payment_transaction = PaymentTransaction.objects.get(provider_payment_id=payment_id)
+        self.assertEqual(payment_transaction.payment_attempt, attempt)
+        self.assertEqual(payment_transaction.status, PaymentTransaction.Status.PAID)
+        complete_page = self.client.get(reverse("checkout_complete"))
+        self.assertContains(complete_page, "Payment confirmed")
+        self.assertContains(complete_page, payment_id)
+        self.assertNotContains(complete_page, "test-private-secret")
+        history_page = self.client.get(reverse("order_history"))
+        self.assertContains(history_page, "Payment: <strong>Paid</strong>")
+        self.assertContains(history_page, payment_id)
+
+    def test_invalid_razorpay_signature_does_not_confirm_payment(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        self.client.post(reverse("checkout"), self.checkout_details())
+        attempt = PaymentAttempt.objects.get()
+        response = self.client.post(
+            reverse("verify_razorpay_payment"),
+            data=json.dumps({
+                "attempt_id": attempt.pk,
+                "razorpay_order_id": attempt.provider_order_id,
+                "razorpay_payment_id": "pay_forged",
+                "razorpay_signature": "not-a-valid-signature",
+            }),
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, PaymentAttempt.Status.PENDING)
+        self.assertFalse(PaymentTransaction.objects.exists())
+
+    def test_customer_failure_callback_records_reported_transaction_and_reason(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        self.client.post(reverse("checkout"), self.checkout_details())
+        attempt = PaymentAttempt.objects.get()
+        response = self.client.post(
+            reverse("report_razorpay_failure"),
+            data=json.dumps({
+                "attempt_id": attempt.pk,
+                "error": {
+                    "code": "BAD_REQUEST_ERROR",
+                    "description": "The bank declined the payment.",
+                    "metadata": {"payment_id": "pay_reported_123"},
+                },
+            }),
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, PaymentAttempt.Status.FAILED)
+        self.assertIn("bank declined", attempt.failure_reason)
+        payment_transaction = PaymentTransaction.objects.get(provider_payment_id="pay_reported_123")
+        self.assertEqual(payment_transaction.source, "checkout_report")
+        self.assertEqual(payment_transaction.status, PaymentTransaction.Status.FAILED)
+
+    def test_verified_failure_webhook_records_reason_and_restores_stock_idempotently(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        self.client.post(reverse("checkout"), self.checkout_details())
+        attempt = PaymentAttempt.objects.get()
+        event_body = json.dumps({
+            "event": "payment.failed",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_failed_123",
+                        "order_id": attempt.provider_order_id,
+                        "amount": 6000,
+                        "currency": "INR",
+                        "error_code": "BAD_REQUEST_ERROR",
+                        "error_description": "The bank declined the payment.",
+                    }
+                }
+            },
+        }).encode("utf-8")
+        signature = hmac.new(
+            b"test-webhook-secret", event_body, hashlib.sha256
+        ).hexdigest()
+        headers = {
+            "HTTP_X_RAZORPAY_SIGNATURE": signature,
+            "HTTP_X_RAZORPAY_EVENT_ID": "evt_payment_failed_123",
+        }
+
+        first_response = self.client.post(
+            reverse("razorpay_webhook"), data=event_body, content_type="application/json", **headers
+        )
+        second_response = self.client.post(
+            reverse("razorpay_webhook"), data=event_body, content_type="application/json", **headers
+        )
+
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(second_response.status_code, 200)
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, PaymentAttempt.Status.FAILED)
+        self.assertIn("bank declined", attempt.failure_reason)
+        self.assertTrue(attempt.stock_released)
+        self.assertEqual(
+            PaymentTransaction.objects.get(provider_payment_id="pay_failed_123").status,
+            PaymentTransaction.Status.FAILED,
+        )
+        self.assertEqual(PaymentWebhookEvent.objects.count(), 1)
+        self.first_product.refresh_from_db()
+        self.assertEqual(self.first_product.stock, 4)
+
+    def test_razorpay_order_creation_failure_is_saved_and_releases_stock(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        with patch(
+            "store.views.create_razorpay_order",
+            side_effect=PaymentProviderError("Gateway is unavailable.", "provider_unavailable"),
+        ):
+            response = self.client.post(reverse("checkout"), self.checkout_details())
+
+        self.assertRedirects(response, reverse("checkout_complete"))
+        attempt = PaymentAttempt.objects.get()
+        self.assertEqual(attempt.status, PaymentAttempt.Status.FAILED)
+        self.assertEqual(attempt.failure_code, "provider_unavailable")
+        self.assertIn("Gateway is unavailable", attempt.failure_reason)
+        self.assertTrue(attempt.stock_released)
+        self.assertTrue(self.client.session["shop_cart"])
+        self.first_product.refresh_from_db()
+        self.assertEqual(self.first_product.stock, 4)
+
+    def test_expired_payment_restores_stock_and_cart(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        self.client.post(reverse("checkout"), self.checkout_details())
+        attempt = PaymentAttempt.objects.get()
+        attempt.expires_at = timezone.now() - timedelta(minutes=1)
+        attempt.save(update_fields=["expires_at"])
+
+        response = self.client.get(reverse("checkout_complete"))
+
+        self.assertContains(response, "Your payment failed")
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, PaymentAttempt.Status.FAILED)
+        self.assertEqual(attempt.failure_code, "payment_window_expired")
+        self.assertEqual(self.client.session["shop_cart"][f"{self.first_product.pk}|M"]["quantity"], 1)
+        self.first_product.refresh_from_db()
+        self.assertEqual(self.first_product.stock, 4)
 
     def test_checkout_shows_bhopal_delivery_scope_and_validates_pin_code(self):
         self.client.post(

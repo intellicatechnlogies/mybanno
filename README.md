@@ -25,6 +25,16 @@ Admins choose sizes from a single horizontal row and select colors from searchab
 
 Set a strong `SECRET_KEY`, `DEBUG=False`, and suitable `ALLOWED_HOSTS` values before deploying publicly.
 
+## Razorpay payments
+
+Checkout groups payment choices like a familiar hosted checkout: PhonePe, Google Pay, or any supported UPI app; debit or credit card; and Cash on Delivery. COD does not access Razorpay. Online choices are validated only after selection; Razorpay Checkout is configured to display the selected app or card type, and the selected choice is stored with the order. The corresponding payment method must also be enabled for the merchant account in Razorpay. Inventory is reserved for 15 minutes while online payment is pending; failed or expired attempts release it. Schedule `py manage.py expire_pending_payments` every few minutes in production to clean up abandoned checkouts even when nobody starts a new checkout. The private key secret is decrypted only on the server; only the public key ID is sent to the browser. Payment signatures are checked server-side, and captured/failed webhook notifications are verified against the raw request body. Payment attempts, selected method, Razorpay order IDs, each returned payment/transaction ID, status, failure code/reason, and verified webhook event IDs are persisted in the database. Payment status is separate from the order's fulfillment status.
+
+If Razorpay reports access denied, the failure message advises checking that `key_id` and `key_secret` are from the same Razorpay account and both use test mode or both use live mode. COD remains available while online credentials are corrected.
+
+Save credentials in the existing `Credential` table with the encrypted credential API (`/api/credentials`, authenticated with `CREDENTIAL_API_KEY`) or your existing secure database administration process. Use service `payment`, leave `account` blank for the active account, and use credential types `key_id`, `key_secret`, and `webhook_secret`. Each value is encrypted by `Credential.set_plain_value()` before storage; the application decrypts it server-side when needed. Do not put these values in templates, JavaScript, source control, or logs. Configure a separate webhook signing secret in the Razorpay dashboard and save that same secret as `webhook_secret`.
+
+Configure the Razorpay webhook URL as `https://<your-domain>/payments/razorpay/webhook/` and subscribe to `payment.captured`, `payment.failed`, and `order.paid`. Serve the site over HTTPS in production and protect the database, backups, `SECRET_KEY`, `CREDENTIAL_ENCRYPTION_KEY`, and `CREDENTIAL_API_KEY`; losing or changing the encryption key without a planned rotation makes saved credentials unreadable. Test with Razorpay test-mode credentials before switching to live keys.
+
 ## AWS S3 database backups
 
 Keep AWS credentials and bucket settings in `aws.json`:
