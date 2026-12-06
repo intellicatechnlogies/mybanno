@@ -360,7 +360,13 @@ def customer_required(view):
 @customer_required
 def order_history(request):
     customer = get_object_or_404(Customer, pk=request.session["customer_id"])
-    orders = ShopOrder.objects.filter(customer=customer).prefetch_related(
+    orders = ShopOrder.objects.filter(customer=customer).filter(
+        Q(payment_attempts__isnull=True)
+        | Q(payment_attempts__status__in=[
+            PaymentAttempt.Status.PAID,
+            PaymentAttempt.Status.COD_PENDING,
+        ])
+    ).distinct().prefetch_related(
         "items",
         Prefetch(
             "payment_attempts",
@@ -375,7 +381,13 @@ def order_history(request):
 def order_invoice_pdf(request, order_number):
     customer = get_object_or_404(Customer, pk=request.session["customer_id"])
     order = get_object_or_404(
-        ShopOrder.objects.prefetch_related("items"),
+        ShopOrder.objects.filter(
+            Q(payment_attempts__isnull=True)
+            | Q(payment_attempts__status__in=[
+                PaymentAttempt.Status.PAID,
+                PaymentAttempt.Status.COD_PENDING,
+            ])
+        ).distinct().prefetch_related("items"),
         order_number=order_number,
         customer=customer,
     )
@@ -1035,6 +1047,29 @@ def mark_payment_paid(attempt_id, payment_id=None, source="checkout"):
             attempt.save(update_fields=[
                 "status", "failure_code", "failure_reason", "paid_at", "updated_at", "stock_released"
             ])
+            remove_order_items_from_customer_cart(attempt)
+
+
+def remove_order_items_from_customer_cart(attempt):
+    if not attempt.customer_id:
+        return
+    for order_item in attempt.order.items.all():
+        if not order_item.product_id:
+            continue
+        cart_item = CustomerCartItem.objects.select_for_update().filter(
+            customer_id=attempt.customer_id,
+            product_id=order_item.product_id,
+            color=order_item.color,
+            size=order_item.size,
+        ).first()
+        if cart_item is None:
+            continue
+        remaining_quantity = cart_item.quantity - order_item.quantity
+        if remaining_quantity <= 0:
+            cart_item.delete()
+        else:
+            cart_item.quantity = remaining_quantity
+            cart_item.save(update_fields=["quantity", "updated_at"])
 
 
 def expire_stale_payment_attempts():
@@ -1257,6 +1292,18 @@ def checkout(request):
 
     expire_stale_payment_attempts()
 
+    pending_attempt = PaymentAttempt.objects.filter(
+        customer=customer,
+        status=PaymentAttempt.Status.PENDING,
+        expires_at__gt=timezone.now(),
+        stock_released=False,
+    ).order_by("-created_at", "-pk").first()
+    if pending_attempt:
+        request.session["last_order_id"] = pending_attempt.order_id
+        request.session["last_payment_attempt_id"] = pending_attempt.pk
+        messages.info(request, "Complete or wait for your pending payment before starting another checkout.")
+        return redirect("checkout_complete")
+
     cart_data = request.session.get("shop_cart", {})
     cart_data = cart_data if isinstance(cart_data, dict) else {}
     if not cart_data:
@@ -1465,8 +1512,6 @@ def checkout(request):
                     payment_attempt.provider_order_id = str(provider_order["id"])
                     payment_attempt.updated_at = timezone.now()
                     payment_attempt.save(update_fields=["provider_order_id", "updated_at"])
-                    request.session["shop_cart"] = {}
-                    customer.cart_items.all().delete()
 
             request.session["last_order_id"] = order.pk
             request.session["last_payment_attempt_id"] = payment_attempt.pk
@@ -1496,7 +1541,7 @@ def checkout_complete(request):
     if attempt and attempt.status == PaymentAttempt.Status.PAID:
         request.session["shop_cart"] = {}
         if order.customer_id == request.session.get("customer_id"):
-            order.customer.cart_items.all().delete()
+            merge_session_cart_into_customer(request, order.customer)
     elif attempt and attempt.status == PaymentAttempt.Status.FAILED and not request.session.get("shop_cart"):
         failed_cart = {}
         for item in order.items.select_related("product").all():

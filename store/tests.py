@@ -21,6 +21,7 @@ from .models import (
     AdminAccount,
     Credential,
     Customer,
+    CustomerCartItem,
     PaymentAttempt,
     PaymentTransaction,
     PaymentWebhookEvent,
@@ -289,7 +290,10 @@ class StorefrontTests(TestCase):
             reverse("cart_add"),
             {"product_id": self.first_product.pk, "size": "S", "quantity": "1"},
         )
-        checkout_response = self.client.post(reverse("checkout"), self.checkout_details())
+        checkout_response = self.client.post(
+            reverse("checkout"),
+            self.checkout_details(payment_method=PaymentAttempt.Method.COD),
+        )
         self.assertRedirects(checkout_response, reverse("checkout_complete"))
         order = ShopOrder.objects.get(customer=customer)
         self.assertTrue(order.order_number.startswith("MB-"))
@@ -763,7 +767,11 @@ class StorefrontTests(TestCase):
         self.assertEqual(item.unit_price, Decimal("60.00"))
         self.first_product.refresh_from_db()
         self.assertEqual(self.first_product.stock, 2)
-        self.assertEqual(self.client.session["shop_cart"], {})
+        self.assertEqual(
+            self.client.session["shop_cart"][f"{self.first_product.pk}|M"]["quantity"],
+            2,
+        )
+        self.assertTrue(CustomerCartItem.objects.filter(customer=self.test_customer).exists())
 
         response = self.client.get(reverse("checkout_complete"))
         self.assertContains(response, "Complete your payment")
@@ -784,6 +792,29 @@ class StorefrontTests(TestCase):
         self.assertContains(response, "UPI")
         self.assertContains(response, "Debit card")
         self.assertContains(response, "Credit card")
+
+    def test_pending_online_payment_stays_in_cart_and_is_hidden_from_order_history(self):
+        self.client.post(
+            reverse("cart_add"),
+            {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
+        )
+        first_checkout = self.client.post(reverse("checkout"), self.checkout_details())
+        self.assertRedirects(first_checkout, reverse("checkout_complete"))
+        order = ShopOrder.objects.get()
+
+        self.assertEqual(self.client.session["shop_cart"][f"{self.first_product.pk}|M"]["quantity"], 1)
+        self.assertTrue(CustomerCartItem.objects.filter(customer=self.test_customer).exists())
+        history = self.client.get(reverse("order_history"))
+        self.assertNotContains(history, order.order_number)
+        self.assertEqual(
+            self.client.get(reverse("order_invoice_pdf", args=[order.order_number])).status_code,
+            404,
+        )
+        self.assertContains(self.client.get(reverse("cart")), "Linen Shirt")
+
+        second_checkout = self.client.post(reverse("checkout"), self.checkout_details())
+        self.assertRedirects(second_checkout, reverse("checkout_complete"))
+        self.assertEqual(ShopOrder.objects.count(), 1)
 
     def test_cash_on_delivery_skips_razorpay_access_and_confirms_order(self):
         self.client.post(
@@ -908,6 +939,8 @@ class StorefrontTests(TestCase):
         self.assertContains(complete_page, "Payment confirmed")
         self.assertContains(complete_page, payment_id)
         self.assertNotContains(complete_page, "test-private-secret")
+        self.assertEqual(self.client.session["shop_cart"], {})
+        self.assertFalse(CustomerCartItem.objects.filter(customer=self.test_customer).exists())
         history_page = self.client.get(reverse("order_history"))
         self.assertContains(history_page, "Payment: <strong>Paid</strong>")
         self.assertContains(history_page, payment_id)
@@ -1006,6 +1039,12 @@ class StorefrontTests(TestCase):
         self.assertEqual(attempt.status, PaymentAttempt.Status.FAILED)
         self.assertIn("bank declined", attempt.failure_reason)
         self.assertTrue(attempt.stock_released)
+        self.assertIn(f"{self.first_product.pk}|M", self.client.session["shop_cart"])
+        self.assertTrue(CustomerCartItem.objects.filter(customer=self.test_customer).exists())
+        self.assertNotContains(
+            self.client.get(reverse("order_history")),
+            attempt.order_number,
+        )
         self.assertEqual(
             PaymentTransaction.objects.get(provider_payment_id="pay_failed_123").status,
             PaymentTransaction.Status.FAILED,
