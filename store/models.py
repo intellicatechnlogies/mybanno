@@ -1,11 +1,16 @@
 from django.db import models
 from django.utils import timezone
 from django.contrib.auth.hashers import check_password, make_password
+from datetime import timedelta
 from decimal import Decimal
 import re
 import uuid
 from .s3_media import display_media_url, thumbnail_media_url
 from .credential_crypto import decrypt_credential_value, encrypt_credential_value
+
+
+def payment_attempt_expiry():
+    return timezone.now() + timedelta(minutes=15)
 
 
 class Product(models.Model):
@@ -344,6 +349,96 @@ class ShopOrderItem(models.Model):
 
     def __str__(self):
         return f"{self.product_name} × {self.quantity}"
+
+
+class PaymentAttempt(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        COD_PENDING = "cod_pending", "Cash on delivery"
+        PAID = "paid", "Paid"
+        FAILED = "failed", "Failed"
+
+    class Method(models.TextChoices):
+        PHONEPE = "phonepe", "PhonePe"
+        GOOGLE_PAY = "google_pay", "Google Pay"
+        UPI = "upi", "UPI"
+        DEBIT_CARD = "debit_card", "Debit card"
+        CREDIT_CARD = "credit_card", "Credit card"
+        COD = "cod", "Cash on Delivery"
+
+    order = models.ForeignKey(ShopOrder, on_delete=models.CASCADE, related_name="payment_attempts")
+    customer = models.ForeignKey(Customer, on_delete=models.SET_NULL, null=True, related_name="payment_attempts")
+    provider = models.CharField(max_length=30, default="razorpay")
+    payment_method = models.CharField(max_length=12, choices=Method.choices, default=Method.UPI)
+    order_number = models.CharField(max_length=32, db_index=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    currency = models.CharField(max_length=3, default="INR")
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING, db_index=True)
+    provider_order_id = models.CharField(max_length=100, null=True, blank=True, unique=True)
+    failure_code = models.CharField(max_length=100, blank=True, default="")
+    failure_reason = models.TextField(blank=True, default="")
+    stock_released = models.BooleanField(default=False)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(default=timezone.now)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(default=payment_attempt_expiry, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [
+            models.Index(fields=["status", "created_at"], name="payment_status_date_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.provider}: {self.order_number} ({self.status})"
+
+
+class PaymentTransaction(models.Model):
+    class Status(models.TextChoices):
+        AUTHORIZED = "authorized", "Authorized"
+        PAID = "paid", "Paid"
+        FAILED = "failed", "Failed"
+
+    payment_attempt = models.ForeignKey(
+        PaymentAttempt,
+        on_delete=models.CASCADE,
+        related_name="transactions",
+    )
+    provider_payment_id = models.CharField(max_length=100, null=True, blank=True, unique=True)
+    status = models.CharField(max_length=12, choices=Status.choices)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    currency = models.CharField(max_length=3, default="INR")
+    failure_code = models.CharField(max_length=100, blank=True, default="")
+    failure_reason = models.TextField(blank=True, default="")
+    source = models.CharField(max_length=20, default="checkout")
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+
+    def __str__(self):
+        return f"{self.provider_payment_id or 'unidentified'}: {self.status}"
+
+
+class PaymentWebhookEvent(models.Model):
+    event_id = models.CharField(max_length=64, unique=True)
+    event_type = models.CharField(max_length=100)
+    payment_attempt = models.ForeignKey(
+        PaymentAttempt,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="webhook_events",
+    )
+    processed = models.BooleanField(default=False)
+    received_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["-received_at", "-pk"]
+
+    def __str__(self):
+        return f"{self.event_type}: {self.event_id}"
 
 
 class CustomerCartItem(models.Model):

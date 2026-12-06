@@ -106,6 +106,18 @@ class MultipleFileField(forms.FileField):
 
 
 class CheckoutForm(forms.Form):
+    payment_method = forms.ChoiceField(
+        choices=[
+            ("phonepe", "PhonePe"),
+            ("google_pay", "Google Pay"),
+            ("upi", "UPI"),
+            ("debit_card", "Debit card"),
+            ("credit_card", "Credit card"),
+            ("cod", "Cash on Delivery"),
+        ],
+        widget=forms.RadioSelect,
+        label="Payment method",
+    )
     recipient_name = forms.CharField(
         max_length=120,
         widget=forms.TextInput(attrs={"autocomplete": "name"}),

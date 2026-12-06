@@ -18,6 +18,19 @@
           {% endfor %}
         </div>
         <strong class="order-history-total">Subtotal ₹{{ order.subtotal|floatformat:2 }}</strong>
+        {% if order.payment_records %}
+          {% with payment=order.payment_records.0 %}
+          <div class="order-payment-details">
+            <p>Payment method: <strong>{{ payment.get_payment_method_display }}</strong></p>
+            <p>Payment: <strong>{{ payment.get_status_display }}</strong> · {{ payment.currency }} {{ payment.amount|floatformat:2 }}</p>
+            {% for transaction in payment.transactions.all %}
+              {% if transaction.provider_payment_id %}<p>Transaction ID: <strong>{{ transaction.provider_payment_id }}</strong></p>{% endif %}
+              {% if transaction.status == 'failed' and transaction.failure_reason %}<p>Failure reason: {{ transaction.failure_reason }}</p>{% endif %}
+            {% endfor %}
+            {% if payment.status == 'failed' and payment.failure_reason %}<p>Failure reason: {{ payment.failure_reason }}</p>{% endif %}
+          </div>
+          {% endwith %}
+        {% endif %}
         <a class="button" href="{% url 'order_invoice_pdf' order_number=order.order_number %}">Download invoice</a>
       </article>
       {% endfor %}

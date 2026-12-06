@@ -1,19 +1,108 @@
 {% extends 'base.html' %}
-{% block title %}Order placed · Mybanno{% endblock %}
+{% block title %}Payment · Mybanno{% endblock %}
 {% block content %}
 <div class="container checkout-page">
   <section class="checkout-success">
+    {% if payment_attempt.status == 'paid' %}
+    <span class="eyebrow">Payment confirmed</span>
+    <h1>Thank you for your order</h1>
+    {% elif payment_attempt.status == 'failed' %}
+    <span class="eyebrow">Payment not completed</span>
+    <h1>Your payment failed</h1>
+    {% elif payment_attempt.status == 'cod_pending' %}
+    <span class="eyebrow">Cash on delivery</span>
+    <h1>Order placed</h1>
+    {% elif payment_attempt %}
+    <span class="eyebrow">Payment required</span>
+    <h1>Complete your payment</h1>
+    {% else %}
     <span class="eyebrow">Order received</span>
     <h1>Thank you for your order</h1>
+    {% endif %}
     <p>Your order number is <strong>{{ order.order_number }}</strong>.</p>
-    <p>We saved your delivery details and order items. Payment is not collected online.</p>
+    {% if payment_attempt.status == 'paid' %}
+    <p>Razorpay confirmed your payment of <strong>₹{{ payment_attempt.amount|floatformat:2 }}</strong>.</p>
+    {% elif payment_attempt.status == 'cod_pending' %}
+    <p>Your order is confirmed. Please pay <strong>₹{{ payment_attempt.amount|floatformat:2 }}</strong> in cash when it is delivered.</p>
+    {% elif payment_attempt.status == 'failed' %}
+    <p>Reason: {{ payment_attempt.failure_reason|default:"Razorpay could not complete this payment." }}</p>
+    <a class="button" href="{% url 'cart' %}">Return to cart and try again</a>
+    {% elif payment_attempt %}
+    <p>Your order is saved, but payment is still pending. Complete payment below to confirm it.</p>
+    {% endif %}
     <div class="checkout-success-summary">
       {% for item in order.items.all %}
       <p>{% if item.color %}<span class="order-color-label"><i style="--swatch:{{ item.color_code }}" aria-hidden="true"></i> {{ item.color }}</span> · {% endif %}{{ item.product_name }}{% if item.size %} · {{ item.size }}{% endif %} × {{ item.quantity }} <strong>{{ item.unit_price|floatformat:2 }}</strong></p>
       {% endfor %}
       <p class="checkout-total">Subtotal <strong>{{ order.subtotal|floatformat:2 }}</strong></p>
     </div>
+    {% if payment_attempt %}
+    <div class="checkout-success-summary">
+      <p>Payment method <strong>{{ payment_attempt.get_payment_method_display }}</strong></p>
+      <p>Payment status <strong>{{ payment_attempt.get_status_display }}</strong></p>
+      {% for payment_transaction in payment_attempt.transactions.all %}
+      {% if payment_transaction.provider_payment_id %}<p>Transaction ID <strong>{{ payment_transaction.provider_payment_id }}</strong></p>{% endif %}
+      {% if payment_transaction.status == 'failed' and payment_transaction.failure_reason %}<p>Failure reason: {{ payment_transaction.failure_reason }}</p>{% endif %}
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if payment_config %}
+    <p id="payment-message" role="status" aria-live="polite"></p>
+    <button class="button" id="razorpay-pay-button" type="button">Pay securely with Razorpay</button>
+    <form id="payment-csrf-form" hidden>{% csrf_token %}</form>
+    {{ payment_config|json_script:"razorpay-payment-config" }}
+    <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+    <script>
+      (() => {
+        const config = JSON.parse(document.getElementById("razorpay-payment-config").textContent);
+        const csrfToken = document.querySelector("#payment-csrf-form [name=csrfmiddlewaretoken]").value;
+        const button = document.getElementById("razorpay-pay-button");
+        const message = document.getElementById("payment-message");
+        const post = (url, data) => fetch(url, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {"Content-Type": "application/json", "X-CSRFToken": csrfToken},
+          body: JSON.stringify(data)
+        });
+        button.addEventListener("click", () => {
+          const checkout = new Razorpay({
+            key: config.key_id,
+            order_id: config.order_id,
+            amount: config.amount,
+            currency: config.currency,
+            config: config.checkout_config,
+            name: config.name,
+            description: config.description,
+            prefill: config.prefill,
+            handler: async (result) => {
+              try {
+                const response = await post(config.verify_url, {...result, attempt_id: config.attempt_id});
+                const data = await response.json();
+                if (!response.ok || !data.success) throw new Error(data.error || "Payment verification failed.");
+                window.location.reload();
+              } catch (error) {
+                message.textContent = error.message || "Payment verification failed. Please contact support.";
+              }
+            },
+            modal: {ondismiss: () => { message.textContent = "Payment was not completed. You can try again."; }}
+          });
+          checkout.on("payment.failed", async (result) => {
+            const error = result.error || {};
+            try {
+              await post(config.failure_url, {attempt_id: config.attempt_id, error});
+              window.location.reload();
+            } catch (_) {
+              message.textContent = "Payment failed. Refresh this page to see the latest payment status.";
+            }
+          });
+          checkout.open();
+        });
+      })();
+    </script>
+    {% endif %}
+    {% if not payment_attempt or payment_attempt.status == 'paid' or payment_attempt.status == 'cod_pending' %}
     <a class="button" href="{% url 'order_invoice_pdf' order_number=order.order_number %}">Download invoice PDF</a>
+    {% endif %}
     <a class="secondary" href="{% url 'index' %}#collection">Continue shopping</a>
   </section>
 </div>
