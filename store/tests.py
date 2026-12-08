@@ -823,7 +823,10 @@ class StorefrontTests(TestCase):
             reverse("cart_add"),
             {"product_id": self.first_product.pk, "size": "M", "quantity": "1"},
         )
-        with patch("store.views.get_razorpay_credentials", side_effect=AssertionError("COD must not access gateway credentials")):
+        with (
+            patch("store.views.get_razorpay_credentials", side_effect=AssertionError("COD must not access gateway credentials")),
+            patch("store.views.send_order_received_email") as send_order_email,
+        ):
             response = self.client.post(
                 reverse("checkout"),
                 self.checkout_details(payment_method=PaymentAttempt.Method.COD),
@@ -831,6 +834,7 @@ class StorefrontTests(TestCase):
 
         self.assertRedirects(response, reverse("checkout_complete"))
         attempt = PaymentAttempt.objects.get()
+        send_order_email.assert_called_once_with(attempt.order_id)
         self.assertEqual(attempt.payment_method, PaymentAttempt.Method.COD)
         self.assertEqual(attempt.provider, "cash_on_delivery")
         self.assertEqual(attempt.status, PaymentAttempt.Status.COD_PENDING)
@@ -839,6 +843,113 @@ class StorefrontTests(TestCase):
         receipt = self.client.get(reverse("checkout_complete"))
         self.assertContains(receipt, "Cash on delivery")
         self.assertContains(receipt, "pay")
+
+    def test_paid_order_notification_is_registered_only_on_first_paid_transition(self):
+        order = ShopOrder.objects.create(
+            customer=self.test_customer,
+            mobile_number=self.test_customer.mobile_number,
+            delivery_address="12 Example Road",
+            subtotal="60.00",
+        )
+        attempt = PaymentAttempt.objects.create(
+            order=order,
+            customer=self.test_customer,
+            order_number=order.order_number,
+            amount=order.subtotal,
+            payment_method=PaymentAttempt.Method.UPI,
+        )
+        from .views import mark_payment_paid
+
+        with patch("store.views.send_order_received_email") as send_order_email:
+            with self.captureOnCommitCallbacks(execute=True) as callbacks:
+                mark_payment_paid(attempt.pk, payment_id="pay_notification_test")
+                mark_payment_paid(attempt.pk, payment_id="pay_notification_test")
+
+        self.assertEqual(len(callbacks), 1)
+        send_order_email.assert_called_once_with(order.pk)
+
+    def test_order_notification_email_includes_admin_order_and_payment_details(self):
+        for credential_type, account, value in (
+            ("app_password", "smtp", "abcd efgh ijkl mnop"),
+            ("from", "smtp", "orders@example.com"),
+            ("to", "smtp", "admin@example.net"),
+        ):
+            credential = Credential(
+                service="email",
+                account=account,
+                credential_type=credential_type,
+            )
+            credential.set_plain_value(value)
+            credential.save()
+
+        order = ShopOrder.objects.create(
+            customer=self.test_customer,
+            mobile_number=self.test_customer.mobile_number,
+            delivery_address="12 Example Road\nAuckland",
+            subtotal="60.00",
+            remarks="Gift wrap requested",
+        )
+        ShopOrderItem.objects.create(
+            order=order,
+            product=self.first_product,
+            product_name="Linen Shirt",
+            color="Blue",
+            color_code="#123abc",
+            size="M",
+            quantity=1,
+            unit_price="60.00",
+        )
+        attempt = PaymentAttempt.objects.create(
+            order=order,
+            customer=self.test_customer,
+            order_number=order.order_number,
+            amount=order.subtotal,
+            payment_method=PaymentAttempt.Method.UPI,
+            provider_order_id="order_email_123",
+            status=PaymentAttempt.Status.PAID,
+        )
+        PaymentTransaction.objects.create(
+            payment_attempt=attempt,
+            provider_payment_id="pay_email_notification",
+            status=PaymentTransaction.Status.PAID,
+            amount=order.subtotal,
+        )
+
+        with (
+            patch("store.order_notifications.get_connection") as get_connection,
+            patch("store.order_notifications.EmailMultiAlternatives") as email_message,
+        ):
+            from .order_notifications import send_order_received_email
+            self.assertTrue(send_order_received_email(order.pk))
+
+        get_connection.assert_called_once_with(
+            host="smtp.gmail.com",
+            port=587,
+            username="orders@example.com",
+            password="abcdefghijklmnop",
+            use_tls=True,
+            timeout=15,
+        )
+        email_message.assert_called_once()
+        message = email_message.call_args.kwargs
+        self.assertEqual(message["to"], ["admin@example.net"])
+        self.assertIn(order.order_number, message["body"])
+        self.assertIn("Gift wrap requested", message["body"])
+        email_message.return_value.send.assert_called_once_with(fail_silently=False)
+        html_body = email_message.return_value.attach_alternative.call_args.args[0]
+        for expected in (
+            order.order_number,
+            "Linen Shirt",
+            "Blue",
+            "#123abc",
+            "Auckland",
+            "UPI",
+            "Paid",
+            "order_email_123",
+            "pay_email_notification",
+            "Gift wrap requested",
+        ):
+            self.assertIn(expected, html_body)
 
     def test_credit_card_choice_is_restricted_to_credit_card_at_razorpay(self):
         self.client.post(

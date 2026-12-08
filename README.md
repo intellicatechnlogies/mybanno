@@ -33,6 +33,10 @@ If Razorpay reports access denied, the failure message advises checking that `ke
 
 Save credentials in the existing `Credential` table with the encrypted credential API (`/api/credentials`, authenticated with `CREDENTIAL_API_KEY`) or your existing secure database administration process. Use service `payment`, leave `account` blank for the active account, and use credential types `key_id`, `key_secret`, and `webhook_secret`. Each value is encrypted by `Credential.set_plain_value()` before storage; the application decrypts it server-side when needed. Do not put these values in templates, JavaScript, source control, or logs. Configure a separate webhook signing secret in the Razorpay dashboard and save that same secret as `webhook_secret`.
 
+## Order email notifications
+
+Order notifications are sent to the configured recipient for COD orders when placed and for online orders after payment is verified. For Gmail SMTP, save credentials with service `email`: use credential type `app_password` for the sender's Google app password and set its `account` to the sender email address, then use credential type `to` (or `to_email`) for the notification recipient email (blank `account`). The sender email can be set using credential type `from` (or `from_email`), or by using the app password's `account`. The app password is used with Gmail SMTP over TLS on port 587. Store all values through the encrypted credential API or secure database administration; never put the password in source code.
+
 Configure the Razorpay webhook URL as `https://<your-domain>/payments/razorpay/webhook/` and subscribe to `payment.captured`, `payment.failed`, and `order.paid`. Serve the site over HTTPS in production and protect the database, backups, `SECRET_KEY`, `CREDENTIAL_ENCRYPTION_KEY`, and `CREDENTIAL_API_KEY`; losing or changing the encryption key without a planned rotation makes saved credentials unreadable. Test with Razorpay test-mode credentials before switching to live keys.
 
 ## AWS S3 database backups
