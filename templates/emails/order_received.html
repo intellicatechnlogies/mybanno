@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <body style="margin:0;padding:0;background:#f4f3ef;color:#20241f;font-family:Arial,Helvetica,sans-serif;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f4f3ef;padding:32px 12px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="640" cellspacing="0" cellpadding="0" style="width:100%;max-width:640px;background:#ffffff;border-radius:18px;overflow:hidden;">
+            <tr>
+              <td style="padding:30px 34px;background:#183c35;color:#ffffff;">
+                <p style="margin:0 0 8px;color:#c5d8c8;font-size:12px;font-weight:bold;letter-spacing:2px;">MYBANNO · ORDER NOTIFICATION</p>
+                <h1 style="margin:0 0 10px;font-size:26px;line-height:1.25;">A new order is in</h1>
+                <p style="margin:0;color:#e0e9e1;font-size:15px;">Order <strong>{{ order.order_number }}</strong> · Record #{{ order.pk }}</p>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:26px 34px 8px;">
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                  <tr>
+                    <td style="padding:0 0 18px;font-size:13px;color:#747b74;">ORDER DATE<br><strong style="display:inline-block;margin-top:5px;color:#20241f;font-size:15px;">{{ order.created_at|date:"M j, Y · g:i A" }}</strong></td>
+                    <td align="right" style="padding:0 0 18px;font-size:13px;color:#747b74;">ORDER STATUS<br><strong style="display:inline-block;margin-top:5px;color:#183c35;font-size:15px;">{{ order.get_status_display }}</strong></td>
+                  </tr>
+                </table>
+                <h2 style="margin:10px 0 12px;font-size:17px;">Customer &amp; delivery</h2>
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f7f8f5;border-radius:12px;">
+                  {% if order.customer %}
+                  <tr><td style="padding:14px 16px 3px;color:#747b74;font-size:12px;">CUSTOMER</td></tr>
+                  <tr><td style="padding:0 16px 10px;font-size:14px;font-weight:bold;">{{ order.customer.first_name }} {{ order.customer.last_name }}</td></tr>
+                  {% if order.customer.email %}<tr><td style="padding:0 16px 10px;font-size:14px;">{{ order.customer.email }}</td></tr>{% endif %}
+                  {% endif %}
+                  <tr><td style="padding:6px 16px 3px;color:#747b74;font-size:12px;">MOBILE</td></tr>
+                  <tr><td style="padding:0 16px 10px;font-size:14px;">{{ order.mobile_number }}</td></tr>
+                  <tr><td style="padding:0 16px 3px;color:#747b74;font-size:12px;">DELIVERY ADDRESS</td></tr>
+                  <tr><td style="padding:0 16px 16px;font-size:14px;line-height:1.6;">{{ order.delivery_address|linebreaksbr }}</td></tr>
+                </table>
+                <h2 style="margin:26px 0 12px;font-size:17px;">Order items</h2>
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
+                  {% for item in order.items.all %}
+                  <tr>
+                    <td style="padding:13px 0;border-bottom:1px solid #eceee9;font-size:14px;line-height:1.5;">
+                      <strong>{{ item.product_name }}</strong>
+                      {% if item.color %}<br><span style="color:#747b74;">Color: {{ item.color }}{% if item.color_code %} ({{ item.color_code }}){% endif %}</span>{% endif %}
+                      {% if item.size %}<br><span style="color:#747b74;">Size: {{ item.size }}</span>{% endif %}
+                      <br><span style="color:#747b74;">Quantity: {{ item.quantity }} · {{ item.unit_price|floatformat:2 }} each</span>
+                    </td>
+                  </tr>
+                  {% endfor %}
+                  <tr><td align="right" style="padding:18px 0 8px;font-size:14px;color:#747b74;">SUBTOTAL <strong style="margin-left:12px;color:#20241f;font-size:18px;">INR {{ order.subtotal|floatformat:2 }}</strong></td></tr>
+                </table>
+                <h2 style="margin:24px 0 12px;font-size:17px;">Payment details</h2>
+                {% for payment in order.payment_records %}
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:10px;background:#f7f8f5;border-radius:12px;">
+                  <tr><td style="padding:15px 16px 4px;color:#747b74;font-size:12px;">PAYMENT METHOD</td></tr>
+                  <tr><td style="padding:0 16px 12px;font-size:14px;font-weight:bold;">{{ payment.get_payment_method_display }}</td></tr>
+                  <tr><td style="padding:0 16px 4px;color:#747b74;font-size:12px;">PAYMENT STATUS · AMOUNT</td></tr>
+                  <tr><td style="padding:0 16px 14px;font-size:14px;"><strong>{{ payment.get_status_display }}</strong> · {{ payment.currency }} {{ payment.amount|floatformat:2 }}</td></tr>
+                  {% if payment.provider_order_id %}<tr><td style="padding:0 16px 10px;font-size:13px;">Razorpay order: {{ payment.provider_order_id }}</td></tr>{% endif %}
+                  {% for payment_transaction in payment.transactions.all %}
+                    {% if payment_transaction.provider_payment_id %}<tr><td style="padding:0 16px 8px;font-size:13px;">Transaction: {{ payment_transaction.provider_payment_id }}</td></tr>{% endif %}
+                    {% if payment_transaction.status == "failed" and payment_transaction.failure_reason %}<tr><td style="padding:0 16px 8px;font-size:13px;color:#9e3f36;">Transaction failure: {{ payment_transaction.failure_reason }}</td></tr>{% endif %}
+                  {% endfor %}
+                  {% if payment.status == "failed" and payment.failure_reason %}<tr><td style="padding:0 16px 14px;font-size:13px;color:#9e3f36;">Failure: {{ payment.failure_reason }}</td></tr>{% endif %}
+                </table>
+                {% empty %}
+                <p style="color:#747b74;font-size:14px;">Payment not recorded.</p>
+                {% endfor %}
+                {% if order.remarks %}
+                <h2 style="margin:24px 0 10px;font-size:17px;">Admin remarks</h2>
+                <p style="padding:14px 16px;background:#fff8e9;border-radius:10px;font-size:14px;line-height:1.6;">{{ order.remarks|linebreaksbr }}</p>
+                {% endif %}
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:18px 34px 26px;color:#8a9089;font-size:12px;border-top:1px solid #eceee9;">This is an automated order notification from Mybanno.</td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>

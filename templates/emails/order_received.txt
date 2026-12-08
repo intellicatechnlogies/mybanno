@@ -1,0 +1,33 @@
+MYBANNO — ORDER RECEIVED
+
+Order {{ order.order_number }} (record #{{ order.pk }})
+Placed: {{ order.created_at|date:"M j, Y, g:i A" }}
+Order status: {{ order.get_status_display }}
+
+CUSTOMER & DELIVERY
+{% if order.customer %}Customer: {{ order.customer.first_name }} {{ order.customer.last_name }}
+Customer email: {{ order.customer.email|default:"Not provided" }}
+{% endif %}Mobile: {{ order.mobile_number }}
+Delivery address:
+{{ order.delivery_address }}
+
+ITEMS
+{% for item in order.items.all %}- {{ item.product_name }}{% if item.color %} · {{ item.color }}{% if item.color_code %} ({{ item.color_code }}){% endif %}{% endif %}{% if item.size %} · {{ item.size }}{% endif %} × {{ item.quantity }} — {{ item.unit_price|floatformat:2 }} each
+{% endfor %}
+Subtotal: INR {{ order.subtotal|floatformat:2 }}
+
+PAYMENT
+{% for payment in order.payment_records %}Method: {{ payment.get_payment_method_display }}
+Status: {{ payment.get_status_display }}
+Amount: {{ payment.currency }} {{ payment.amount|floatformat:2 }}
+{% if payment.provider_order_id %}Razorpay order: {{ payment.provider_order_id }}
+{% endif %}{% for payment_transaction in payment.transactions.all %}{% if payment_transaction.provider_payment_id %}Transaction: {{ payment_transaction.provider_payment_id }}
+{% endif %}{% if payment_transaction.status == "failed" and payment_transaction.failure_reason %}Transaction failure: {{ payment_transaction.failure_reason }}
+{% endif %}{% endfor %}{% if payment.status == "failed" and payment.failure_reason %}Failure: {{ payment.failure_reason }}
+{% endif %}
+{% empty %}Not recorded
+{% endfor %}
+{% if order.remarks %}
+ADMIN REMARKS
+{{ order.remarks }}
+{% endif %}

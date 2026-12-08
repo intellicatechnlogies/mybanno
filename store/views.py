@@ -57,6 +57,7 @@ from .payments import (
     verify_payment_signature,
     verify_webhook_signature,
 )
+from .order_notifications import send_order_received_email
 from .s3_media import delete_media_url, get_media_s3_client, load_media_config
 
 PRODUCT_BATCH_SIZE = 50
@@ -1011,6 +1012,7 @@ def mark_payment_failed(attempt_id, code, reason, payment_id=None, source="webho
 def mark_payment_paid(attempt_id, payment_id=None, source="checkout"):
     with transaction.atomic():
         attempt = PaymentAttempt.objects.select_for_update().select_related("order").get(pk=attempt_id)
+        newly_paid = attempt.status != PaymentAttempt.Status.PAID
         if payment_id:
             payment_transaction, created = PaymentTransaction.objects.get_or_create(
                 provider_payment_id=payment_id,
@@ -1031,7 +1033,7 @@ def mark_payment_paid(attempt_id, payment_id=None, source="checkout"):
                 payment_transaction.save(update_fields=[
                     "status", "failure_code", "failure_reason", "source", "updated_at"
                 ])
-        if attempt.status != PaymentAttempt.Status.PAID:
+        if newly_paid:
             stock_reserved = reserve_order_stock_again(attempt)
             if not stock_reserved and attempt.order_id:
                 order = attempt.order
@@ -1048,6 +1050,9 @@ def mark_payment_paid(attempt_id, payment_id=None, source="checkout"):
                 "status", "failure_code", "failure_reason", "paid_at", "updated_at", "stock_released"
             ])
             remove_order_items_from_customer_cart(attempt)
+            transaction.on_commit(
+                lambda order_id=attempt.order_id: send_order_received_email(order_id)
+            )
 
 
 def remove_order_items_from_customer_cart(attempt):
@@ -1475,6 +1480,7 @@ def checkout(request):
             if is_cod:
                 request.session["shop_cart"] = {}
                 customer.cart_items.all().delete()
+                send_order_received_email(order.pk)
             elif credential_error:
                 mark_payment_failed(
                     payment_attempt.pk,
